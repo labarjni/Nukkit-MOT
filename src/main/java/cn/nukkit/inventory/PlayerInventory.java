@@ -759,21 +759,21 @@ public class PlayerInventory extends BaseInventory {
                 pk.windowid = ContainerSetContentPacket_v113.SPECIAL_CREATIVE;
                 pk.eid = p.getId();
                 if (!p.isSpectator()) {
-                    pk.slots = Item.getCreativeItems(p.getGameVersion()).toArray(Item.EMPTY_ARRAY);
+                    pk.slots = Item.getCreativeItems(p).toArray(Item.EMPTY_ARRAY);
                 }
                 p.dataPacket(pk);
             } else {
                 InventoryContentPacket pk = new InventoryContentPacket();
                 pk.inventoryId = ContainerIds.CREATIVE;
-                if (!p.isSpectator()) { //fill it for all gamemodes except spectator
-                    pk.slots = Item.getCreativeItems(p.getGameVersion()).toArray(Item.EMPTY_ARRAY);
+                if (!p.isSpectator()) {
+                    pk.slots = Item.getCreativeItems(p).toArray(Item.EMPTY_ARRAY);
                 }
                 p.dataPacket(pk);
             }
         } else {
             CreativeContentPacket pk = new CreativeContentPacket();
             if (!p.isSpectator()) {
-                pk.creativeItems = Item.getCreativeItemsAndGroups();
+                pk.creativeItems = Item.getFilteredCreativeItems(p);
             }
             p.dataPacket(pk);
         }
