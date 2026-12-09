@@ -2,7 +2,7 @@ name: Java CI with Maven
 
 on:
   push:
-    branches: [ feature/java-25 ]
+    branches: [ feature/java-25, master ]
   pull_request:
     branches: [ feature/java-25 ]
 
@@ -30,7 +30,6 @@ jobs:
       with:
         name: Nukkit-MOT
         path: staging
-    # 生成信息
     - name: Get Short SHA
       id: vars
       run: echo "sha_short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
@@ -38,8 +37,6 @@ jobs:
       id: time
       if: github.repository == 'MemoriesOfTime/Nukkit-MOT' && contains(github.ref_name, 'master')
       run: printf 'time=%s\n' "$(TZ=Asia/Shanghai git show -s --date=format-local:'%Y/%m/%d-%H:%M:%S' --format=%cd HEAD)" >> "$GITHUB_OUTPUT"
-    # 推送到minebbs；第三方服务任何故障只标记本步骤，不影响 CI 结果
-    # Push to MineBBS; third-party outages must only mark this step, never fail the job
     - name: Update MineBBS information
       if: success() && github.event_name == 'push' && github.repository == 'MemoriesOfTime/Nukkit-MOT' && contains(github.ref_name, 'master')
       continue-on-error: true
@@ -55,8 +52,6 @@ jobs:
         base='https://open.minebbs.com/api/openapi/v1'
         changelog=$(git log -1 --pretty=%B)
 
-        # API 恒返回 HTTP 200，真实结果在响应体 status 字段（2000 = 成功），必须读信封判断
-        # The API always answers HTTP 200; the real result lives in the body status field (2000 = OK)
         post() {
           local name="$1" path="$2" body="$3" resp status
           if ! resp=$(curl -sS --fail-with-body --max-time 60 --retry 2 --retry-delay 5 \
@@ -80,3 +75,99 @@ jobs:
           "$(jq -cn --arg v "$MINEBBS_VERSION" --arg f "$MINEBBS_FILE_URL" '{version_string: $v, file_url: $f}')"
         post "update" "/resources/$MINEBBS_RESOURCE_ID/updates" \
           "$(jq -cn --arg t "$MINEBBS_TITLE" --arg m "$changelog" '{title: $t, message: $m}')"
+
+  sync-master-to-feature:
+    if: >
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/master' &&
+      github.repository == 'MemoriesOfTime/Nukkit-MOT'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v6
+      with:
+        fetch-depth: 0
+
+    - name: Create or reuse PR master -> feature/java-25
+      id: pr
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        SRC: master
+        DST: feature/java-25
+      run: |
+        set -euo pipefail
+
+        existing=$(gh pr list \
+          --base "$DST" \
+          --head "$SRC" \
+          --state open \
+          --json number \
+          --jq '.[0].number // empty')
+
+        if [ -n "$existing" ]; then
+          echo "Found existing PR #$existing"
+          pr_number="$existing"
+        else
+          if git merge-base --is-ancestor "origin/$SRC" "origin/$DST"; then
+            echo "master already merged into $DST, no PR needed"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Creating new PR $SRC -> $DST"
+          pr_url=$(gh pr create \
+            --base "$DST" \
+            --head "$SRC" \
+            --title "chore: sync master into $DST" \
+            --body "Automatic PR: merge \`$SRC\` into \`$DST\`.
+
+        Created by workflow after push to \`$SRC\` (commit ${{ github.sha }}).
+        If there are no conflicts, it will be merged and closed automatically." \
+            --json number --jq '.number' 2>/dev/null || \
+          gh pr list --base "$DST" --head "$SRC" --state open --json number --jq '.[0].number')
+
+          pr_number="$pr_url"
+          echo "Created PR #$pr_number"
+        fi
+
+        echo "pr_number=$pr_number" >> "$GITHUB_OUTPUT"
+
+    - name: Check mergeability and auto-merge
+      if: steps.pr.outputs.skip != 'true' && steps.pr.outputs.pr_number != ''
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        PR: ${{ steps.pr.outputs.pr_number }}
+        DST: feature/java-25
+      run: |
+        set -euo pipefail
+
+        for i in $(seq 1 10); do
+          state=$(gh pr view "$PR" --json mergeable --jq '.mergeable')
+          echo "Attempt $i: mergeable=$state"
+          [ "$state" != "UNKNOWN" ] && break
+          sleep 5
+        done
+
+        if [ "$state" = "CONFLICTING" ]; then
+          echo "::warning::PR #$PR has conflicts, required review"
+          gh pr edit "$PR" --add-label "merge-conflict" || true
+          exit 0
+        fi
+
+        if [ "$state" != "MERGEABLE" ]; then
+          echo "::warning::PR #$PR not MERGEABLE (state=$state)"
+          exit 0
+        fi
+
+        echo "No conflicts, merging PR #$PR"
+        gh pr merge "$PR" \
+          --merge \
+          --delete-branch=false \
+          --admin=false \
+          || { echo "::error::Cannot merge PR #$PR"; exit 1; }
+
+        echo "PR #$PR merged and closed"
