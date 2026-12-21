@@ -14,10 +14,7 @@ import cn.nukkit.event.player.PlayerOffhandInventoryChangeEvent;
 import cn.nukkit.item.Item;
 import cn.nukkit.item.ItemBlock;
 import cn.nukkit.item.ItemCrossbow;
-import cn.nukkit.item.ItemDurable;
 import cn.nukkit.item.ItemMap;
-import cn.nukkit.item.ItemSpear;
-import cn.nukkit.network.process.UsingItemReceive;
 import cn.nukkit.network.protocol.*;
 import cn.nukkit.network.protocol.types.ContainerIds;
 import cn.nukkit.network.protocol.types.inventory.ContainerSlotType;
@@ -39,8 +36,6 @@ public class PlayerInventory extends BaseInventory {
 
     protected int itemInHandIndex = 0;
     private long heldItemRevision;
-    private int pendingUseSlot = -1;
-    private int pendingUseTick;
     private boolean crossbowChangeInProgress;
 
     public PlayerInventory(EntityHumanType player) {
@@ -93,7 +88,7 @@ public class PlayerInventory extends BaseInventory {
             }
         }
 
-        this.setHeldItemIndex(slot, false, true);
+        this.setHeldItemIndex(slot, false);
         return true;
     }
 
@@ -117,12 +112,8 @@ public class PlayerInventory extends BaseInventory {
     }
 
     public void setHeldItemIndex(int index, boolean send) {
-        this.setHeldItemIndex(index, send, false);
-    }
-
-    private void setHeldItemIndex(int index, boolean send, boolean fromClient) {
         if (index >= 0 && index < this.getHotbarSize()) {
-            this.updateHeldItemIndex(index, fromClient);
+            this.updateHeldItemIndex(index);
 
             if (this.getHolder() instanceof Player && send) {
                 this.sendHeldItem((Player) this.getHolder());
@@ -132,38 +123,14 @@ public class PlayerInventory extends BaseInventory {
         }
     }
 
-    private void updateHeldItemIndex(int index, boolean fromClient) {
+    private void updateHeldItemIndex(int index) {
         if (this.itemInHandIndex != index) {
-            if (this.getHolder() instanceof Player player) {
-                if (!fromClient || !this.keepUseUntilTickEnd(player, index)) {
-                    this.pendingUseSlot = -1;
-                    player.setUsingItem(false);
-                }
-            }
             this.itemInHandIndex = index;
             this.heldItemRevision++;
-        }
-    }
-
-    private boolean keepUseUntilTickEnd(Player player, int index) {
-        if (player.getStartActionTick() < 0 || player.isJavaClient()) {
-            return false;
-        }
-        int tick = player.getServer().getTick();
-        if (player.isUsingItem()) {
-            Item held = this.getItemInHandFast();
-            if (!UsingItemReceive.isHoldToUseItem(held) || held instanceof ItemSpear || held instanceof ItemCrossbow) {
-                return false;
+            if (this.getHolder() instanceof Player player) {
+                player.resetCrossbowInputState();
             }
-            this.pendingUseSlot = this.itemInHandIndex;
-            this.pendingUseTick = tick;
-        } else if (this.pendingUseSlot < 0 || this.pendingUseTick != tick) {
-            return false;
         }
-        if (index == this.pendingUseSlot) {
-            this.pendingUseSlot = -1;
-        }
-        return true;
     }
 
     public Item getItemInHand() {
@@ -303,16 +270,6 @@ public class PlayerInventory extends BaseInventory {
         return this.setItem(this.itemInHandIndex, item);
     }
 
-    /**
-     * 仅在事件回调未更换手持物时提交更新。
-     * <p>
-     * Commits an update only if event listeners left the held item in place.
-     */
-    @ApiStatus.Internal
-    public boolean setItemInHandIfUnchanged(Item item, long revision) {
-        return this.heldItemRevision == revision && this.setItem(this.itemInHandIndex, item, true, revision);
-    }
-
     public int getHeldItemSlot() {
         return this.itemInHandIndex;
     }
@@ -322,7 +279,7 @@ public class PlayerInventory extends BaseInventory {
             return;
         }
 
-        this.updateHeldItemIndex(slot, false);
+        this.updateHeldItemIndex(slot);
 
         if (this.getHolder() instanceof Player) {
             this.sendHeldItem((Player) this.getHolder());
@@ -368,24 +325,10 @@ public class PlayerInventory extends BaseInventory {
     @Override
     public void onSlotChange(int index, Item before, boolean send) {
         EntityHuman holder = this.getHolder();
-        if (index == this.pendingUseSlot && holder instanceof Player player) {
-            this.pendingUseSlot = -1;
-            if (player.getStartActionTick() >= 0 && !player.isUsingItem()) {
-                player.setUsingItem(false);
-            }
-        }
         if (index == this.itemInHandIndex) {
             this.heldItemRevision++;
             if (holder instanceof Player player) {
                 player.resetCrossbowInputState();
-                if (player.getStartActionTick() >= 0 && UsingItemReceive.isHoldToUseItem(before)) {
-                    // A durability write is still the same hold. A replacement cannot inherit it.
-                    Item after = this.getItemInHand();
-                    if (!UsingItemReceive.isHoldToUseItem(after)
-                            || !before.equals(after, !(before instanceof ItemDurable), false)) {
-                        player.setUsingItem(false);
-                    }
-                }
             }
         }
         if (holder instanceof Player && !((Player) holder).spawned) {
@@ -474,14 +417,10 @@ public class PlayerInventory extends BaseInventory {
 
     @Override
     public boolean setItem(int index, Item item, boolean send) {
-        return this.setItem(index, item, send, -1);
-    }
-
-    private boolean setItem(int index, Item item, boolean send, long expectedHeldRevision) {
         if (index < 0 || index >= this.size) {
             return false;
         } else if (item.getId() == 0 || item.getCount() <= 0) {
-            return expectedHeldRevision < 0 ? this.clear(index, send) : this.clear(index, send, expectedHeldRevision);
+            return this.clear(index, send);
         }
 
         if (index >= this.getSize()) { // Armor change
@@ -502,9 +441,6 @@ public class PlayerInventory extends BaseInventory {
             item = ev.getNewItem();
         }
 
-        if (expectedHeldRevision >= 0 && this.heldItemRevision != expectedHeldRevision) {
-            return false;
-        }
         if (item instanceof cn.nukkit.item.ItemBundle bundle) {
             ensureUniqueBundleId(index, bundle);
         }
@@ -521,10 +457,6 @@ public class PlayerInventory extends BaseInventory {
 
     @Override
     public boolean clear(int index, boolean send) {
-        return this.clear(index, send, -1);
-    }
-
-    private boolean clear(int index, boolean send, long expectedHeldRevision) {
         Item old = this.slots.get(index);
         if (old != null) {
             Item item = new ItemBlock(Block.get(BlockID.AIR), null, 0);
@@ -554,9 +486,6 @@ public class PlayerInventory extends BaseInventory {
                 item = ev.getNewItem();
             }
 
-            if (expectedHeldRevision >= 0 && this.heldItemRevision != expectedHeldRevision) {
-                return false;
-            }
             if (item.getId() != Item.AIR) {
                 this.slots.put(index, item.clone());
             } else {
@@ -826,30 +755,25 @@ public class PlayerInventory extends BaseInventory {
 
         if (p.protocol < 407) {
             if (p.protocol < ProtocolInfo.v1_2_0) {
-                // 1.1.x 仅创造模式下发创造列表，其余模式保留客户端内置列表。
-                // Only creative 1.1.x clients get the list; other modes keep the built-in one.
-                if (!p.isCreative()) {
-                    return;
-                }
                 ContainerSetContentPacket_v113 pk = new ContainerSetContentPacket_v113();
                 pk.windowid = ContainerSetContentPacket_v113.SPECIAL_CREATIVE;
                 pk.eid = p.getId();
-                // 1.1.x 解析不了的物品已由 getCreativeItems 按 isSupportedOn 过滤。
-                // Items a 1.1.x client cannot parse are already filtered by isSupportedOn.
-                pk.slots = Item.getCreativeItems(p.getGameVersion()).toArray(Item.EMPTY_ARRAY);
+                if (!p.isSpectator()) {
+                    pk.slots = Item.getCreativeItems(p).toArray(Item.EMPTY_ARRAY);
+                }
                 p.dataPacket(pk);
             } else {
                 InventoryContentPacket pk = new InventoryContentPacket();
                 pk.inventoryId = ContainerIds.CREATIVE;
-                if (!p.isSpectator()) { //fill it for all gamemodes except spectator
-                    pk.slots = Item.getCreativeItems(p.getGameVersion()).toArray(Item.EMPTY_ARRAY);
+                if (!p.isSpectator()) {
+                    pk.slots = Item.getCreativeItems(p).toArray(Item.EMPTY_ARRAY);
                 }
                 p.dataPacket(pk);
             }
         } else {
             CreativeContentPacket pk = new CreativeContentPacket();
             if (!p.isSpectator()) {
-                pk.creativeItems = Item.getCreativeItemsAndGroups();
+                pk.creativeItems = Item.getFilteredCreativeItems(p);
             }
             p.dataPacket(pk);
         }

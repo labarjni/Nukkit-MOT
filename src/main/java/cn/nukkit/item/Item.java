@@ -726,6 +726,54 @@ public class Item implements Cloneable, BlockID, ItemID, ItemNamespaceId, Protoc
         CREATIVE_ITEMS.clear();
     }
 
+    public static ArrayList<Item> getCreativeItems(Player player) {
+        if (player == null) {
+            return getCreativeItems(GameVersion.getLastVersion());
+        }
+        return new ArrayList<>(getFilteredCreativeItems(player).getItems(player.getGameVersion()));
+    }
+
+    public static CreativeItems getFilteredCreativeItems(Player player) {
+        if (player == null) {
+            return getCreativeItemsAndGroups();
+        }
+
+        GameVersion version = player.getGameVersion();
+        CreativeItems original = getCreativeItemsAndGroups();
+        CreativeItems filtered = new CreativeItems();
+
+        Set<CreativeItemGroup> usedGroups = new LinkedHashSet<>();
+        for (Map.Entry<Item, CreativeItemGroup> entry : original.getContents(version).entrySet()) {
+            Item item = entry.getKey();
+            if (ItemCreativePermissions.hasPermission(item, player)) {
+                CreativeItemGroup group = entry.getValue();
+                filtered.add(item, group);
+                if (group != null) {
+                    usedGroups.add(group);
+                }
+            }
+        }
+        for (CreativeItemGroup group : original.getGroups(version)) {
+            if (usedGroups.contains(group)) {
+                filtered.addGroup(group);
+            }
+        }
+
+        return filtered;
+    }
+
+    public static Item getCreativeItemByNetId(Player player, int netId) {
+        CreativeItems filtered = getFilteredCreativeItems(player);
+        int currentId = 1;
+        for (Item item : filtered.getItems(player.getGameVersion())) {
+            if (currentId == netId) {
+                return item;
+            }
+            currentId++;
+        }
+        return null;
+    }
+
     public static ArrayList<Item> getCreativeItems() {
         return new ArrayList<>(getCreativeItemsAndGroups().getItems());
     }
@@ -850,7 +898,7 @@ public class Item implements Cloneable, BlockID, ItemID, ItemNamespaceId, Protoc
     }
 
     public static boolean isCreativeItem(GameVersion gameVersion, Item item) {
-        for (Item aCreative : Item.getCreativeItemsAndGroups().getItems(gameVersion)) {
+        for (Item aCreative : CREATIVE_ITEMS.getItems(gameVersion)) {
             if (item.equals(aCreative, !item.isTool())) {
                 return true;
             }
