@@ -270,8 +270,11 @@ buildTools.compileClasspath += sourceSets.main.get().output + sourceSets.main.ge
 val dependencyDownloadRepos = listOf(
     "https://repo1.maven.org/maven2/",
     "https://repo.opencollab.dev/maven-releases/",
+    "https://repo.opencollab.dev/maven-snapshots/",
     "https://repo.okaeri.cloud/releases",
     "https://maven.daporkchop.net/",
+    "https://repo.lanink.cn/repository/maven-releases/",
+    "https://repo.lanink.cn/repository/maven-snapshots/",
     "https://repo.lanink.cn/repository/maven-public/"
 )
 
@@ -512,6 +515,10 @@ tasks {
 
         destinationDirectory.set(file("$projectDir/target"))
         archiveClassifier.set("")
+
+        // shadowJar 是文档化的构建入口，与 mvn package 一样同时产出 Lite 引导版
+        // shadowJar is the documented build entry; emit the Lite flavor like mvn package
+        dependsOn(liteJar)
 
         // 与 Maven shaded jar 对齐：内嵌 DEPENDENCIES.txt（Bootstrap 不在其入口，仅随包分发）
         // Match the Maven shaded jar, which also embeds DEPENDENCIES.txt

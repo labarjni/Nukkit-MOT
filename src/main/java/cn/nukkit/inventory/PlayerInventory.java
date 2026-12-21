@@ -755,6 +755,11 @@ public class PlayerInventory extends BaseInventory {
 
         if (p.protocol < 407) {
             if (p.protocol < ProtocolInfo.v1_2_0) {
+                // 1.1.x 仅创造模式下发创造列表，其余模式保留客户端内置列表。
+                // Only creative 1.1.x clients get the list; other modes keep the built-in one.
+                if (!p.isCreative()) {
+                    return;
+                }
                 ContainerSetContentPacket_v113 pk = new ContainerSetContentPacket_v113();
                 pk.windowid = ContainerSetContentPacket_v113.SPECIAL_CREATIVE;
                 pk.eid = p.getId();

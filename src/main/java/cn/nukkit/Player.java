@@ -39,6 +39,7 @@ import cn.nukkit.form.window.FormWindowDialog;
 import cn.nukkit.inventory.*;
 import cn.nukkit.inventory.request.ItemStackRequestHandler;
 import cn.nukkit.inventory.transaction.*;
+import cn.nukkit.inventory.transaction.action.BeaconItemAction;
 import cn.nukkit.inventory.transaction.action.DropItemAction;
 import cn.nukkit.inventory.transaction.action.InventoryAction;
 import cn.nukkit.inventory.transaction.action.SlotChangeAction;
@@ -198,6 +199,12 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
     public static final float DEFAULT_SPEED = 0.1f;
     public static final float MAXIMUM_SPEED = 0.5f;
+    private static final double MOVEMENT_COLLISION_TOLERANCE = 0.1;
+    private static final double LOW_PROFILE_HEIGHT = 0.6;
+    private static final double STANDING_HEIGHT = 1.8;
+    private static final double MOVEMENT_DESYNC_LIMIT_SQUARED = 9;
+    private static final double MOVEMENT_DESYNC_STUCK_SQUARED = 0.25;
+    private static final int MOVEMENT_DESYNC_TICKS = 20;
     public static final float DEFAULT_FLY_SPEED = 0.05f;
     public static final float DEFAULT_VERTICAL_FLY_SPEED = 1.0f;
 
@@ -399,6 +406,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     protected Color locatorBarColor;
 
     protected boolean checkMovement = true;
+    private int movementBlockedSinceTick = -1;
 
     private PermissibleBase perm;
     /**
@@ -548,6 +556,14 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
      * 上一次被甜浆果丛伤害的tick
      */
     protected int lastSweetBerryBushDamageTick;
+
+    /**
+     * 当前风弹爆发或重锤猛击的冲击点高度（NaN 表示无）；落地时只结算该点以下的摔落。
+     * <p>
+     * Height of the active wind-charge burst or mace smash impulse (NaN when none);
+     * on landing only the drop below this height deals fall damage.
+     */
+    private double impulseImpactY = Double.NaN;
 
     private float speedToSend = DEFAULT_SPEED;
 
@@ -917,6 +933,35 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         this.inAirTicks = 0;
     }
 
+    /**
+     * 记录最新冲击点，冲击点以上部分的摔落不造成伤害。
+     * <p>
+     * Records the latest impulse impact; the drop above its height deals no fall damage.
+     */
+    public void setIgnoreFallDamageFromCurrentImpulse(double impactY) {
+        this.impulseImpactY = impactY;
+    }
+
+    /**
+     * 合并重锤猛击冲击点，保留较低高度以延续当前冲击的摔落结算。
+     * <p>
+     * Merges a mace smash impact, keeping the lower height for the active impulse.
+     */
+    public void setIgnoreFallDamageFromCurrentMaceSmash(double impactY) {
+        this.impulseImpactY = Double.isNaN(this.impulseImpactY) ? impactY : Math.min(this.impulseImpactY, impactY);
+    }
+
+    @Override
+    protected void updateFallState(boolean onGround) {
+        if (onGround && !Double.isNaN(this.impulseImpactY) && this.highestPosition > this.y) {
+            // 先把最高点收窄到冲击点，父类按收窄后的高度结算并重置
+            // Clamp the apex to the impulse height first; the superclass settles and resets from there
+            this.highestPosition = this.y + Math.max(0, Math.min(this.highestPosition - this.y, this.impulseImpactY - this.y));
+            this.impulseImpactY = Double.NaN;
+        }
+        super.updateFallState(onGround);
+    }
+
     @Override
     public boolean isOnline() {
         return this.connected && this.loggedIn;
@@ -1138,10 +1183,20 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
     @Override
     public void setSkin(Skin skin) {
-        if (skin.isFullyTransparent()) {
-            skin = Skin.NO_PERSONA_SKIN;
-        }
         Skin previousSkin = this.getSkin();
+        // 公共默认皮肤不能承载单账号归属；其余皮肤未声明归属时继承当前账号，覆盖异步预登录路径
+        // The shared default cannot carry a per-account owner; other skins inherit it when omitted,
+        // covering async pre-login paths
+        if (previousSkin != null && !previousSkin.getUdid().isEmpty() && skin.getUdid().isEmpty()) {
+            if (skin == Skin.NO_PERSONA_SKIN) {
+                skin = previousSkin.getDefaultSkin();
+            } else {
+                skin.setUdid(previousSkin.getUdid());
+            }
+        }
+        if (skin.isFullyTransparent()) {
+            skin = skin.getDefaultSkin();
+        }
         super.setSkin(skin);
         if (!this.spawned) {
             return;
@@ -1642,6 +1697,9 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                     }
 
                     if (!this.level.populateChunk(chunkX, chunkZ)) {
+                        if (this.spawned && this.teleportPosition == null) {
+                            continue;
+                        }
                         // 保中心向外顺序,避免外圈幽灵区块(等价 Allay enqueueFirst+break)
                         // Preserve center-out order, avoiding ghost chunks (cf. Allay enqueueFirst+break)
                         break;
@@ -2626,6 +2684,11 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         return this.gamemode == SPECTATOR;
     }
 
+    @Override
+    public boolean canFreeze() {
+        return !this.isSpectator() && super.canFreeze();
+    }
+
     /**
      * Check player game mode
      *
@@ -2642,6 +2705,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
      * <p>
      * Wind Charged / Weaving / Oozing / Infested were introduced in 1.21.0
      * (protocol v685); sending them to older clients crashes the client.
+     * Freezing was introduced in 1.26.70 (protocol v2259).
      *
      * @param effectId effect id to check
      * @return whether the player's client can receive a packet for this effect
@@ -2651,9 +2715,10 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             return effectId != Effect.WIND_CHARGED
                     && effectId != Effect.WEAVING
                     && effectId != Effect.OOZING
-                    && effectId != Effect.INFESTED;
+                    && effectId != Effect.INFESTED
+                    && effectId != Effect.FREEZING;
         }
-        return true;
+        return this.protocol >= ProtocolInfo.v1_26_70 || effectId != Effect.FREEZING;
     }
 
     @Override
@@ -2725,7 +2790,6 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         boolean netherPortal = false;
         boolean endPortal = false;
         boolean scaffolding = false;
-        boolean powderSnow = false;
 
         for (Block block : getCollisionHelper().getCollisionBlocks()) {
             switch (block.getId()) {
@@ -2738,13 +2802,9 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 case Block.SCAFFOLDING:
                     scaffolding = true;
                     break;
-                case Block.POWDER_SNOW:
-                    powderSnow = true;
-                    break;
             }
 
-            block.onEntityCollide(this);
-            block.getLevelBlockAtLayer(1).onEntityCollide(this);
+            this.handleBlockCollision(block);
         }
 
         this.setDataFlag(DATA_FLAGS_EXTENDED, DATA_FLAG_IN_SCAFFOLDING, scaffolding);
@@ -2894,30 +2954,6 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 }
             }
         }
-
-        if (this.getFreezingTicks() < 140 && powderSnow) {
-            if (getFreezingTicks() == 0) {
-                this.setSprinting(false);
-            }
-            this.addFreezingTicks(1);
-            EntityFreezeEvent event = new EntityFreezeEvent(this);
-            this.server.getPluginManager().callEvent(event);
-            if (!event.isCancelled()) {
-                this.addMovementSpeedModifier(EntityMovementSpeedModifier.of(EntityMovementSpeedModifier.FREEZING, getFreezingTicks() * (float) -3.58e-4, EntityMovementSpeedModifier.Operation.ADD));
-            }
-        }
-        if (!powderSnow) {
-            if (this.getFreezingTicks() > 0) {
-                this.addFreezingTicks(-1);
-                this.addMovementSpeedModifier(EntityMovementSpeedModifier.of(EntityMovementSpeedModifier.FREEZING, getFreezingTicks() * (float) -3.58e-4, EntityMovementSpeedModifier.Operation.ADD));
-            } else {
-                this.removeMovementSpeedModifier(EntityMovementSpeedModifier.FREEZING);
-            }
-        }
-
-        if (this.getFreezingTicks() == 140 && this.getServer().getTick() % 40 == 0) {
-            this.attack(new EntityDamageEvent(this, DamageCause.FREEZING, getFrostbiteInjury()));
-        }
     }
 
     /**
@@ -2935,6 +2971,107 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         }
     }
 
+    /** Two pose-independent bands tolerate client/server stance disagreement and foot contact. */
+    private boolean isMovementBlocked(double dx, double dy, double dz) {
+        if (this.isSpectator() || this.noClip || this.riding != null
+                || !this.server.getServerConfig().playerSettings().movementCollisionCheck()) {
+            return false;
+        }
+
+        AxisAlignedBB box = this.boundingBox.getOffsetBoundingBox(dx, dy, dz);
+        double scale = Math.min(1, this.getScale());
+        double tolerance = this.movementCollisionTolerance(box);
+        AxisAlignedBB probe = box.shrink(tolerance, 0, tolerance);
+        double fromFeet = this.boundingBox.getMinY();
+        double feet = box.getMinY();
+        double coreTop = (LOW_PROFILE_HEIGHT - MOVEMENT_COLLISION_TOLERANCE) * scale;
+        probe.setMinY(feet + MOVEMENT_COLLISION_TOLERANCE * scale);
+        probe.setMaxY(feet + coreTop);
+        double step = this.getStepHeight() * scale;
+        if (this.collidesWithSolid(probe, null)) {
+            probe.setMinY(feet + step);
+            probe.setMaxY(feet + STANDING_HEIGHT * scale - step);
+            if (this.collidesWithSolid(probe, null)) {
+                return true;
+            }
+        }
+
+        // Merged long steps do not describe a single vertical path. Allow either ordering of
+        // short horizontal/vertical motion, including jumping onto blocks and leaving overhangs.
+        if (dy == 0 || dx * dx + dz * dz > 1 || this.isGliding() || this.riptideTicks > 0
+                || (this.adventureSettings != null && this.adventureSettings.get(Type.FLYING))) {
+            return false;
+        }
+        AxisAlignedBB occupied = null;
+        if (dy < 0) {
+            probe.setMinY(feet + step);
+            probe.setMaxY(fromFeet + step);
+        } else {
+            probe.setMinY(fromFeet + coreTop);
+            probe.setMaxY(feet + coreTop);
+            // A piston may insert a block into the old core before lifting the player out.
+            occupied = this.boundingBox.shrink(tolerance, 0, tolerance);
+            occupied.setMinY(fromFeet + MOVEMENT_COLLISION_TOLERANCE * scale);
+            occupied.setMaxY(fromFeet + coreTop);
+        }
+        if (!this.collidesWithSolid(probe, occupied)) {
+            return false;
+        }
+        return (dx == 0 && dz == 0)
+                || this.collidesWithSolid(probe.getOffsetBoundingBox(-dx, 0, -dz), occupied);
+    }
+
+    private double movementCollisionTolerance(AxisAlignedBB box) {
+        float coordinate = (float) Math.max(Math.max(Math.abs(box.getMinX()), Math.abs(box.getMaxX())),
+                Math.max(Math.abs(box.getMinZ()), Math.abs(box.getMaxZ())));
+        // Never invert the horizontal probe for a small player at far float coordinates.
+        double maxTolerance = Math.min(0.25, Math.min(box.getMaxX() - box.getMinX(),
+                box.getMaxZ() - box.getMinZ()) * 0.45);
+        return Math.min(maxTolerance, Math.max(MOVEMENT_COLLISION_TOLERANCE * Math.min(1, this.getScale()),
+                2 * Math.ulp(coordinate)));
+    }
+
+    private boolean collidesWithSolid(AxisAlignedBB probe, AxisAlignedBB occupied) {
+        if (!this.level.hasCollision(this, probe, false)) {
+            return false;
+        }
+        return !CollisionHelper.getCollisionBlocks(this.level, probe, this, true, false, block -> {
+            int id = block.getId();
+            return !block.canPassThrough() && id != BlockID.SCAFFOLDING && id != BlockID.POWDER_SNOW
+                    && (occupied == null || !block.collidesWithBB(occupied));
+        }).isEmpty();
+    }
+
+    private void groundBlockedMovement() {
+        double tolerance = this.movementCollisionTolerance(this.boundingBox);
+        AxisAlignedBB feet = this.boundingBox.shrink(tolerance, 0, tolerance);
+        double feetY = feet.getMinY();
+        feet.setMaxY(feetY + this.getStepHeight() * Math.min(1, this.getScale()));
+        feet.setMinY(feetY - 0.75);
+        // Keep the exposed-top rule: body contact with a stacked wall cannot ground a player.
+        this.onGround = CollisionHelper.hasExposedBlockSupport(this.level, this, feet);
+        this.isCollided = this.onGround;
+        this.updateFallState(this.onGround);
+    }
+
+    private Location liftOntoSupport(Location pos) {
+        AxisAlignedBB feet = this.boundingBox.clone();
+        feet.setMaxY(feet.getMinY() + this.getStepHeight() * Math.min(1, this.getScale()));
+        double top = feet.getMinY();
+        for (AxisAlignedBB shape : CollisionHelper.getCollisionCubes(this.level, this, feet)) {
+            if (shape.getMaxY() <= feet.getMaxY()) {
+                top = Math.max(top, shape.getMaxY());
+            }
+        }
+        double lift = top - feet.getMinY();
+        // 重同步必须接受门禁允许的姿态，不能用完整站立盒再次拒绝低顶棚。
+        // Resync must accept every pose admitted by the movement gate, including under low ceilings.
+        if (lift <= 0 || this.isMovementBlocked(0, lift, 0)) {
+            return pos;
+        }
+        return new Location(pos.x, pos.y + lift, pos.z, pos.yaw, pos.pitch, pos.headYaw, pos.level);
+    }
+
     protected void handleMovement(Vector3 clientPos, int tickDiff) {
         if (!this.isAlive() || !this.spawned || this.teleportPosition != null || this.isSleeping()) {
             return;
@@ -2949,41 +3086,8 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
         double distanceSquared = clientPos.distanceSquared(this);
         if (distanceSquared == 0) {
-            if (this.lastYaw != this.yaw || this.lastPitch != this.pitch) {
-                if (!this.firstMove) {
-                    Location from = new Location(this.x, this.y, this.z, this.lastYaw, this.lastPitch, this.level);
-                    Location to = this.getLocation();
-
-                    PlayerMoveEvent moveEvent = new PlayerMoveEvent(this, from, to);
-                    this.server.getPluginManager().callEvent(moveEvent);
-
-                    if (moveEvent.isCancelled()) {
-                        this.teleport(from, null);
-                        return;
-                    }
-
-                    this.lastYaw = to.yaw;
-                    this.lastPitch = to.pitch;
-
-                    if (!to.equals(moveEvent.getTo())) { // If plugins modify the destination
-                        this.teleport(moveEvent.getTo(), null);
-                    } else {
-                        this.needSendRotation = true;
-                    }
-                } else {
-                    // Seed the rollback position when the first input only changes rotation.
-                    this.lastX = this.x;
-                    this.lastY = this.y;
-                    this.lastZ = this.z;
-                    this.lastYaw = this.yaw;
-                    this.lastPitch = this.pitch;
-                    this.needSendRotation = true;
-                    this.firstMove = false;
-                }
-            }
-
-            if (this.speed == null) speed = new Vector3(0, 0, 0);
-            else this.speed.setComponents(0, 0, 0);
+            this.movementBlockedSinceTick = -1;
+            this.handleStationaryInput();
             return;
         }
 
@@ -3022,8 +3126,13 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         double dz = clientPos.z - this.z;
 
         // fastMove collision resolution + speed check on server correction amount (EC pattern)
+        boolean blocked = false;
         if (!revert) {
-            this.fastMove(dx, dy, dz);
+            blocked = this.isMovementBlocked(dx, dy, dz);
+            if (!blocked) {
+                this.movementBlockedSinceTick = -1;
+                this.fastMove(dx, dy, dz);
+            }
 
             // Calculate server correction amount (how much fastMove deviated from client position)
             double diffX = this.x - clientPos.x;
@@ -3046,13 +3155,35 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                     }
                 }
 
-                // Accept client position (revert flag handles correction at end)
-                this.x = clientPos.x;
-                this.y = clientPos.y;
-                this.z = clientPos.z;
-                this.boundingBox.setBounds(this.x - 0.3, this.y, this.z - 0.3, this.x + 0.3, this.y + this.getHeight(), this.z + 0.3);
-
-                this.checkChunks();
+                if (!blocked) {
+                    // Accept client position (revert flag handles correction at end).
+                    this.x = clientPos.x;
+                    this.y = clientPos.y;
+                    this.z = clientPos.z;
+                    this.recalculateBoundingBox(false);
+                    this.checkChunks();
+                } else if (!revert) {
+                    int tick = this.server.getTick();
+                    if (this.movementBlockedSinceTick < 0) {
+                        this.movementBlockedSinceTick = tick;
+                    }
+                    boolean stuck = distanceSquared > MOVEMENT_DESYNC_STUCK_SQUARED
+                            && tick - this.movementBlockedSinceTick >= MOVEMENT_DESYNC_TICKS;
+                    if (distanceSquared > MOVEMENT_DESYNC_LIMIT_SQUARED || stuck) {
+                        PlayerInvalidMoveEvent ev = new PlayerInvalidMoveEvent(this, true);
+                        this.getServer().getPluginManager().callEvent(ev);
+                        revert = !ev.isCancelled() && ev.isRevert();
+                        this.movementBlockedSinceTick = -1;
+                        if (revert) {
+                            server.getLogger().debug(username + ": blocked position diverged, distanceSquared=" + distanceSquared);
+                        }
+                    }
+                    if (!revert) {
+                        this.groundBlockedMovement();
+                        this.handleStationaryInput();
+                        return;
+                    }
+                }
             }
 
             // Ground check
@@ -3150,10 +3281,16 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
         // Unified revert handling (EC pattern: MODE_NORMAL for softer correction)
         if (revert) {
+            this.movementBlockedSinceTick = -1;
+            if (blocked) {
+                // This input never changed the authoritative position; lastXYZ may be unseeded.
+                from = this.liftOntoSupport(new Location(this.x, this.y, this.z, from.yaw, from.pitch, this.level));
+                this.firstMove = false;
+            }
             this.x = from.x;
             this.y = from.y;
             this.z = from.z;
-            this.boundingBox.setBounds(this.x - 0.3, this.y, this.z - 0.3, this.x + 0.3, this.y + this.getHeight(), this.z + 0.3);
+            this.recalculateBoundingBox(false);
 
             this.lastX = from.x;
             this.lastY = from.y;
@@ -3270,8 +3407,42 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         }
     }
 
+    private void handleStationaryInput() {
+        if (this.lastYaw != this.yaw || this.lastPitch != this.pitch) {
+            if (!this.firstMove) {
+                Location from = new Location(this.x, this.y, this.z, this.lastYaw, this.lastPitch, this.level);
+                Location to = this.getLocation();
+                PlayerMoveEvent moveEvent = new PlayerMoveEvent(this, from, to);
+                this.server.getPluginManager().callEvent(moveEvent);
+                if (moveEvent.isCancelled()) {
+                    this.teleport(from, null);
+                    return;
+                }
+                this.lastYaw = to.yaw;
+                this.lastPitch = to.pitch;
+                if (!to.equals(moveEvent.getTo())) {
+                    this.teleport(moveEvent.getTo(), null);
+                } else {
+                    this.needSendRotation = true;
+                }
+            } else {
+                // Seed the rollback position when the first input only changes rotation.
+                this.lastX = this.x;
+                this.lastY = this.y;
+                this.lastZ = this.z;
+                this.lastYaw = this.yaw;
+                this.lastPitch = this.pitch;
+                this.needSendRotation = true;
+                this.firstMove = false;
+            }
+        }
+        if (this.speed == null) this.speed = new Vector3(0, 0, 0);
+        else this.speed.setComponents(0, 0, 0);
+    }
+
     protected void resetClientMovement() {
         this.newPosition = null;
+        this.movementBlockedSinceTick = -1;
     }
 
     protected void setLastLocation(Location location) {
@@ -3689,6 +3860,35 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             }
         }
         return super.entityBaseTick(tickDiff) || hasUpdated;
+    }
+
+    @Override
+    protected void onFreezingStateUpdated(int previousFreezingTicks) {
+        // 碰撞检查可能提前返回，仍须在此清理残留减速。
+        // Collision checks may return early; clear stale slowdown here.
+        if (!this.isAlive() || this.isSpectator() || this.getFreezingTicks() <= 0) {
+            this.removeMovementSpeedModifier(EntityMovementSpeedModifier.FREEZING);
+            return;
+        }
+
+        if (this.isInPowderSnow()) {
+            EntityFreezeEvent event = new EntityFreezeEvent(this);
+            this.server.getPluginManager().callEvent(event);
+            if (event.isCancelled()) {
+                this.removeMovementSpeedModifier(EntityMovementSpeedModifier.FREEZING);
+                return;
+            }
+            if (previousFreezingTicks <= 0 && this.getFreezingTicks() > 0 && this.canFreeze()) {
+                this.setSprinting(false);
+            }
+        }
+
+        if (this.getFreezingTicks() <= 0) {
+            this.removeMovementSpeedModifier(EntityMovementSpeedModifier.FREEZING);
+            return;
+        }
+        this.addMovementSpeedModifier(EntityMovementSpeedModifier.of(EntityMovementSpeedModifier.FREEZING,
+                this.getFreezingTicks() * (float) -3.58e-4, EntityMovementSpeedModifier.Operation.ADD));
     }
 
     boolean tryAcceptClickAir() {
@@ -4323,6 +4523,17 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                                     }
                                 }
                             }
+                            for (RuntimeItemMapping.RuntimeEntry paletteEntry : RuntimeItems.getMapping(this.gameVersion).getItemPaletteEntries()) {
+                                if (paletteEntry.isCustomItem() && Item.getCustomItemDefinition(paletteEntry.getIdentifier()) == null) {
+                                    entries.add(new ItemComponentPacket.ItemDefinition(
+                                            paletteEntry.getIdentifier(),
+                                            paletteEntry.getRuntimeId(),
+                                            false,
+                                            2, // ItemVersion.NONE: 方块物品形态 / block item form
+                                            null
+                                    ));
+                                }
+                            }
                             itemComponentPacket.setEntries(entries);
                         } else {
                             if (!Item.getCustomItemDefinition().isEmpty()) {
@@ -4481,6 +4692,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             this.sendAttributes();
             this.inventory.sendCreativeContents();
             this.server.sendFullPlayerListData(this);
+            this.server.sendRecipeList(this);
 
             if (this.isOp() || this.hasPermission("nukkit.textcolor")) {
                 this.setRemoveFormat(false);
@@ -4829,21 +5041,16 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                     ignoreCoordinateMove = true;
                 } else if (this.riding instanceof EntityBoat boat) {
                     if (this.protocol >= ProtocolInfo.v1_21_130_28) {
-                        double moveVecX = authPacket.getMotion().getX();
-                        double moveVecY = authPacket.getMotion().getY();
-                        moveVecX = NukkitMath.clamp(moveVecX, -1, 1);
-                        moveVecY = NukkitMath.clamp(moveVecY, -1, 1);
                         boolean isMobileAndClassicMovement = authPacket.getInputMode() == InputMode.TOUCH && authPacket.getInteractionModel() == AuthInteractionModel.CLASSIC;
                         if (isMobileAndClassicMovement) {
-                            // Press both left and right to move forward and press 1 to turn the boat.
-                            boolean left = authPacket.getInputData().contains(AuthInputAction.PADDLE_LEFT), right = authPacket.getInputData().contains(AuthInputAction.PADDLE_RIGHT);
-                            if (left && right) {
-                                boat.onPlayerInput(this, 0, 1);
-                            } else {
-                                boat.onPlayerInput(this, left? 1: right? -1: 0, 0);
-                            }
+                            boat.onPlayerInput(this,
+                                    authPacket.getInputData().contains(AuthInputAction.PADDLE_LEFT),
+                                    authPacket.getInputData().contains(AuthInputAction.PADDLE_RIGHT));
                         } else {
-                            boat.onPlayerInput(this, moveVecX, moveVecY);
+                            boat.onPlayerInput(this,
+                                    NukkitMath.clamp(authPacket.getMotion().getX(), -1, 1),
+                                    NukkitMath.clamp(authPacket.getMotion().getY(), -1, 1),
+                                    authPacket.getInputData().contains(AuthInputAction.UP));
                         }
                         ignoreCoordinateMove = true;
                     } else {
@@ -5722,21 +5929,24 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 //                    }
                 }
                 break;
-            case ProtocolInfo.BLOCK_ENTITY_DATA_PACKET:
+            case ProtocolInfo.BLOCK_ENTITY_DATA_PACKET: {
                 if (!this.spawned || !this.isAlive()) {
                     break;
                 }
                 BlockEntityDataPacket blockEntityDataPacket = (BlockEntityDataPacket) packet;
-                this.craftingType = CRAFTING_SMALL;
-                this.resetCraftingGridType();
-
                 pos = this.temporalVector.setComponents(blockEntityDataPacket.x, blockEntityDataPacket.y, blockEntityDataPacket.z);
-                if (pos.distanceSquared(this) > 10000) {
-                    break;
+                BlockEntity target = pos.distanceSquared(this) <= 10000 ? this.level.getBlockEntity(pos) : null;
+                boolean beaconUpdate = target instanceof BlockEntityBeacon;
+                if (!beaconUpdate) {
+                    this.craftingType = CRAFTING_SMALL;
+                    this.resetCraftingGridType();
                 }
 
-                BlockEntity t = this.level.getBlockEntity(pos);
-                if (t instanceof BlockEntitySpawnable) {
+                if (target instanceof BlockEntitySpawnable spawnable) {
+                    if (beaconUpdate && this.isInventorySAIGateActive()) {
+                        spawnable.spawnTo(this);
+                        break;
+                    }
                     CompoundTag nbt;
                     try {
                         nbt = NBTIO.read(blockEntityDataPacket.namedTag, ByteOrder.LITTLE_ENDIAN, true);
@@ -5744,11 +5954,17 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                         throw new RuntimeException(e);
                     }
 
-                    if (!((BlockEntitySpawnable) t).updateCompoundTag(nbt, this)) {
-                        ((BlockEntitySpawnable) t).spawnTo(this);
+                    if (!spawnable.updateCompoundTag(nbt, this)) {
+                        spawnable.spawnTo(this);
+                        if (beaconUpdate) {
+                            this.needSendInventory = true;
+                        }
+                    } else if (beaconUpdate) {
+                        this.resetCraftingGridType();
                     }
                 }
                 break;
+            }
             default:
                 break;
         }
@@ -5928,6 +6144,13 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
             if (a == null) {
                 this.getServer().getLogger().debug("Unmatched inventory action from " + this.username + ": " + networkInventoryAction);
+                this.needSendInventory = true;
+                return;
+            }
+
+            if (a instanceof BeaconItemAction) {
+                // 伴随提示的槽位扣款由客户端预演，服务器在方块实体确认包到达时结算。
+                // The client predicts the debit in this packet. The server settles it on block entity confirmation.
                 this.needSendInventory = true;
                 return;
             }
@@ -6231,12 +6454,11 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                                     Item serverItem = inventory.getItemInHand();
                                     Item clientItem = useItemData.itemInHand;
 
-                                    boolean canProceed = serverItem.equals(clientItem);
-                                    if (!canProceed && clientItem.isNull()
-                                            && serverItem.getCount() == 1
-                                            && serverItem.canBeActivated()) {
-                                        canProceed = true;
-                                    }
+                                    // 客户端预测整栈消耗时可能上报空气；方块自身能否激活（如末影之眼）与物品能否激活无关。
+                                    // A predicted full consumption may report air here; the block's own activation
+                                    // (e.g. the ender eye) does not depend on the item being activatable.
+                                    boolean canProceed = serverItem.equals(clientItem)
+                                            || UsingItemReceive.isPredictedFullConsumption(serverItem, clientItem);
 
                                     if (canProceed) {
                                         Item i = serverItem;
@@ -6343,7 +6565,9 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                             }
 
                             item = this.inventory.getItemInHand();
-                            if (useItemData.itemInHand == null || !item.equalsFast(useItemData.itemInHand)) {
+                            boolean predictedFullConsumption = UsingItemReceive.isPredictedFullConsumption(
+                                    item, useItemData.itemInHand);
+                            if (!UsingItemReceive.shouldUseClickAirItem(item, useItemData.itemInHand)) {
                                 server.getLogger().debug(this.username + ": CLICK_AIR held item mismatch, server="
                                         + item + ", client=" + useItemData.itemInHand);
                                 this.needSendHeldItem = true;
@@ -6387,6 +6611,8 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                                 if (!item.onUse(this, ticksUsed)) {
                                     this.inventory.sendContents(this);
                                 }
+                            } else if (predictedFullConsumption) {
+                                this.needSendHeldItem = true;
                             }
                             break;
                         case InventoryTransactionPacket.USE_ITEM_ACTION_USE_AS_ATTACK:
@@ -7817,6 +8043,10 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                     message = "death.attack.drown";
                     break;
 
+                case FREEZING:
+                    message = "death.attack.freeze";
+                    break;
+
                 case CONTACT:
                     if (cause instanceof EntityDamageByBlockEvent) {
                         int id = ((EntityDamageByBlockEvent) cause).getDamager().getId();
@@ -8911,6 +9141,9 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
     public void sendAllInventories() {
         for (Inventory inv : this.windows.keySet()) {
+            if (this.protocol < ProtocolInfo.v1_2_0 && !(inv instanceof PlayerInventory)) {
+                continue;
+            }
             inv.sendContents(this);
 
             if (inv instanceof PlayerInventory) {
@@ -8983,13 +9216,12 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             // Don't trust the client to handle this
             this.moveBlockUIContents(Player.ANVIL_WINDOW_ID); // LOOM_WINDOW_ID is the same as ANVIL_WINDOW_ID?
             this.moveBlockUIContents(Player.ENCHANT_WINDOW_ID);
-            this.moveBlockUIContents(Player.BEACON_WINDOW_ID);
             this.moveBlockUIContents(Player.GRINDSTONE_WINDOW_ID);
             this.moveBlockUIContents(Player.SMITHING_WINDOW_ID);
             this.moveBlockUIContents(Player.STONECUTTER_WINDOW_ID);
             this.moveBlockUIContents(Player.CARTOGRAPHY_WINDOW_ID);
 
-            this.playerUIInventory.clearAll();
+            this.playerUIInventory.resetContents();
 
             if (this.craftingGrid instanceof BigCraftingGrid && this.connected) {
                 this.craftingGrid = this.playerUIInventory.getCraftingGrid();
@@ -9106,6 +9338,9 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         return getChunkCacheFromData(GameVersion.byProtocol(protocol, false), chunkX, chunkZ, subChunkCount, payload, dimension);
     }
 
+    private static final int MAX_CACHED_CHUNK_PACKET_BYTES = 1024 * 1024;
+    private static final ThreadLocal<LevelChunkPacket> CHUNK_CACHE_PACKET = new ThreadLocal<>();
+
     /**
      * Get chunk cache from data
      *
@@ -9119,40 +9354,56 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     public static BatchPacket getChunkCacheFromData(GameVersion gameVersion, int chunkX, int chunkZ, int subChunkCount, byte[] payload, int dimension) {
         int protocol = gameVersion.getProtocol();
 
-        LevelChunkPacket pk = new LevelChunkPacket();
-        pk.chunkX = chunkX;
-        pk.chunkZ = chunkZ;
-        pk.dimension = dimension;
-        pk.subChunkCount = subChunkCount;
-        pk.data = payload;
-        pk.protocol = protocol;
-        pk.gameVersion = gameVersion;
-        pk.tryEncode();
-
-        byte[] buf = pk.getBuffer();
-        int lengthPrefixBytes = 1;
-        for (int remaining = buf.length; (remaining >>>= 7) != 0; ) {
-            lengthPrefixBytes++;
+        LevelChunkPacket pk = CHUNK_CACHE_PACKET.get();
+        if (pk != null) {
+            CHUNK_CACHE_PACKET.set(null);
+        } else {
+            pk = new LevelChunkPacket();
         }
-        // This stream owns an exact batch and is never reused after compression.
-        BinaryStream batched = new BinaryStream(new byte[lengthPrefixBytes + buf.length]).reset();
-        batched.putUnsignedVarInt(buf.length);
-        batched.put(buf);
+        BinaryStream batched = ThreadCache.acquireBinaryStream();
         try {
-            byte[] owned = batched.getBufferUnsafe();
-            // Preserve trimmed bytes if a future writer changes the capacity.
-            byte[] bytes = batched.getCount() == owned.length ? owned : batched.getBuffer();
+            pk.chunkX = chunkX;
+            pk.chunkZ = chunkZ;
+            pk.dimension = dimension;
+            pk.subChunkCount = subChunkCount;
+            pk.cacheEnabled = false;
+            pk.requestSubChunks = false;
+            pk.subChunkLimit = 0;
+            pk.blobIds = null;
+            pk.data = payload;
+            pk.clientBiomeUpdate = false;
+            pk.protocol = protocol;
+            pk.gameVersion = gameVersion;
+            pk.isEncoded = false;
+            pk.tryEncode();
+
+            byte[] pkBuf = pk.getBufferUnsafe();
+            int pkLen = pk.getCount();
+            batched.reset();
+            batched.reserve(5 + pkLen);
+            batched.putUnsignedVarInt(pkLen);
+            batched.put(pkBuf, 0, pkLen);
+
             BatchPacket compress = new BatchPacket();
             if (Server.getInstance().useSnappy && protocol >= ProtocolInfo.v1_19_30_23) {
-                compress.payload = SnappyCompression.compress(bytes);
+                compress.payload = SnappyCompression.compress(batched.getBuffer());
             } else if (protocol >= ProtocolInfo.v1_16_0) {
-                compress.payload = Zlib.deflateRaw(bytes, Server.getInstance().networkCompressionLevel);
+                compress.payload = Zlib.deflateRaw(batched, Server.getInstance().networkCompressionLevel);
             } else {
-                compress.payload = Zlib.deflatePre16Packet(bytes, Server.getInstance().networkCompressionLevel);
+                compress.payload = Zlib.deflatePre16Packet(batched.getBuffer(), Server.getInstance().networkCompressionLevel);
             }
             return compress;
         } catch (Exception e) {
             throw new RuntimeException(e);
+        } finally {
+            ThreadCache.releaseBinaryStream(batched);
+            byte[] pkRaw = pk.getBufferUnsafe();
+            pk.data = null;
+            pk.blobIds = null;
+            pk.reset();
+            if (pkRaw != null && pkRaw.length <= MAX_CACHED_CHUNK_PACKET_BYTES && CHUNK_CACHE_PACKET.get() == null) {
+                CHUNK_CACHE_PACKET.set(pk);
+            }
         }
     }
 
@@ -9943,12 +10194,22 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         this.uuid = loginChainData.getClientUUID(verifiedName);
         this.rawUUID = Binary.writeUUID(this.uuid);
 
+        // 网易皮肤归属：登录链 uid 即皮肤拥有者，写入 Skin 供换肤与存档携带
+        // NetEase skin ownership: the login-chain uid owns this skin; stored on Skin for later
+        // skin changes and persistence
+        if (this.gameVersion.isNetEase()) {
+            Long netEaseUid = loginChainData.getNetEaseUID();
+            if (netEaseUid != null && netEaseUid > 0) {
+                loginSkin.setUdid(Long.toString(netEaseUid));
+            }
+        }
+
         if (!loginSkin.isValid()) {
             this.close("", "disconnectionScreen.invalidSkin");
             return;
         }
         Skin skin = loginSkin;
-        this.setSkin(skin.isPersona() && !this.getServer().personaSkins ? Skin.NO_PERSONA_SKIN : skin);
+        this.setSkin(skin.isPersona() && !this.getServer().personaSkins ? skin.getDefaultSkin() : skin);
 
         // NetherNet 跳过加密握手，登录链改用信令身份断言绑定，防止捕获的链被重放
         // NetherNet skips the encryption handshake, so bind the login chain to the signaling identity instead

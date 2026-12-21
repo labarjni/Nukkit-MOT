@@ -25,10 +25,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.DatagramSocket;
-import java.net.InetAddress;
-import java.net.InetSocketAddress;
-import java.net.ServerSocket;
+import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -208,6 +205,7 @@ class NetherNetInterfaceTest {
                                                         InetSocketAddress media) {
         NetherNetChildChannel channel = mock(NetherNetChildChannel.class);
         when(channel.signaledAddress()).thenReturn(new SourcedAddress(signaling, AddressSource.SIGNALING, null));
+        when(channel.mediaAddress()).thenReturn(new SourcedAddress(media, AddressSource.ICE, null));
         when(channel.remoteAddress()).thenReturn(media);
         when(channel.isOpen()).thenReturn(true);
         when(channel.isActive()).thenReturn(true);
@@ -217,16 +215,59 @@ class NetherNetInterfaceTest {
     }
 
     @Test
-    void sharedPortTakesThePlayerAddressFromSignaling() {
+    void sharedPortTakesThePlayerAddressFromTheRelayLeg() {
         NetherNetChildChannel channel = mock(NetherNetChildChannel.class);
-        InetSocketAddress client = new InetSocketAddress("203.0.113.10", 41000);
+        InetSocketAddress client = new InetSocketAddress("203.0.113.10", 51234);
+        InetSocketAddress signaling = new InetSocketAddress("203.0.113.10", 41000);
         InetSocketAddress leg = new InetSocketAddress("127.0.0.1", 52000);
-        when(channel.signaledAddress()).thenReturn(new SourcedAddress(client, AddressSource.SIGNALING, null));
+        when(channel.mediaAddress()).thenReturn(new SourcedAddress(leg, AddressSource.ICE, null));
+        when(channel.signaledAddress()).thenReturn(new SourcedAddress(signaling, AddressSource.SIGNALING, null));
+        when(channel.remoteAddress()).thenReturn(leg);
+        NetherNetMediaRelay relay = mock(NetherNetMediaRelay.class);
+        when(relay.clientFor(leg)).thenReturn(client);
+
+        assertEquals(client, NetherNetInterface.playerAddress(channel, relay),
+                "the relay knows the client's real UDP address; the signaling one carries a TCP port and means nothing");
+    }
+
+    @Test
+    void sharedPortFallsBackToSignalingWhileNoLegCanBeResolved() {
+        NetherNetChildChannel channel = mock(NetherNetChildChannel.class);
+        InetSocketAddress signaling = new InetSocketAddress("203.0.113.10", 41000);
+        InetSocketAddress leg = new InetSocketAddress("127.0.0.1", 52000);
+        when(channel.mediaAddress()).thenReturn(new SourcedAddress(leg, AddressSource.ICE, null));
+        when(channel.signaledAddress()).thenReturn(new SourcedAddress(signaling, AddressSource.SIGNALING, null));
         when(channel.remoteAddress()).thenReturn(leg);
 
-        assertEquals(client, NetherNetInterface.playerAddress(channel, true),
-                "the media peer is the loopback leg, so identity comes from signaling");
-        assertEquals(leg, NetherNetInterface.playerAddress(channel, false),
+        assertEquals(signaling, NetherNetInterface.playerAddress(channel, mock(NetherNetMediaRelay.class)),
+                "a reaped leg leaves the signaling source as the fallback");
+    }
+
+    @Test
+    void sharedPortResolvesNothingBeforeTheSelectedPairIsAdopted() {
+        NetherNetChildChannel channel = mock(NetherNetChildChannel.class);
+        InetSocketAddress signaling = new InetSocketAddress("203.0.113.10", 41000);
+        InetSocketAddress media = new InetSocketAddress("203.0.113.11", 52000);
+        when(channel.mediaAddress()).thenReturn(
+                new SourcedAddress(new InetSocketAddress(0), AddressSource.UNKNOWN, null));
+        when(channel.signaledAddress()).thenReturn(new SourcedAddress(signaling, AddressSource.SIGNALING, null));
+        when(channel.remoteAddress()).thenReturn(media);
+        NetherNetMediaRelay relay = mock(NetherNetMediaRelay.class);
+
+        assertEquals(signaling, NetherNetInterface.playerAddress(channel, relay),
+                "with no selected pair yet there is no leg to resolve");
+        verify(relay, never()).clientFor(any());
+    }
+
+    @Test
+    void dedicatedPortTakesTheSelectedPair() {
+        NetherNetChildChannel channel = mock(NetherNetChildChannel.class);
+        InetSocketAddress signaling = new InetSocketAddress("203.0.113.10", 41000);
+        InetSocketAddress media = new InetSocketAddress("203.0.113.10", 51234);
+        when(channel.signaledAddress()).thenReturn(new SourcedAddress(signaling, AddressSource.SIGNALING, null));
+        when(channel.remoteAddress()).thenReturn(media);
+
+        assertEquals(media, NetherNetInterface.playerAddress(channel, null),
                 "a dedicated media port reports the selected pair");
     }
 
@@ -238,7 +279,7 @@ class NetherNetInterfaceTest {
                 new SourcedAddress(new InetSocketAddress(0), AddressSource.UNKNOWN, null));
         when(channel.remoteAddress()).thenReturn(leg);
 
-        assertEquals(leg, NetherNetInterface.playerAddress(channel, true));
+        assertEquals(leg, NetherNetInterface.playerAddress(channel, mock(NetherNetMediaRelay.class)));
     }
 
     @Test
@@ -545,11 +586,11 @@ class NetherNetInterfaceTest {
     @Timeout(30)
     void plainServerPortSharesItWithASystemAssignedInternalPort() throws Exception {
         Server server = MockServer.get();
-        int port = freeTcpPort();
+        int port = freeTcpUdpPort();
         lenient().when(server.getPort()).thenReturn(port);
         lenient().when(server.getPropertyString(eq("server-udp-ports"), anyString())).thenReturn(String.valueOf(port));
 
-        try (RakNetStandIn rakNet = new RakNetStandIn()) {
+        try (RakNetStandIn rakNet = new RakNetStandIn(port)) {
             NetherNetInterface shared = new NetherNetInterface(server, new NetherNetSettings(), rakNet.rakNet);
             try {
                 assertNotNull(rakNet.listener.pipeline().get(NetherNetMediaRelay.HANDLER_NAME), "server-port alone switches the relay on");
@@ -621,6 +662,21 @@ class NetherNetInterfaceTest {
         }
     }
 
+    private static int freeTcpUdpPort() throws IOException {
+        for (int attempt = 0; attempt < 100; attempt++) {
+            try (ServerSocket probe = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+                int port = probe.getLocalPort();
+                try (DatagramSocket ignored = bindUdp(port)) {
+                    return port;
+                } catch (BindException inUse) {
+                    // TCP/UDP 命名空间独立，必须找到两侧同时空闲的端口。
+                    // TCP and UDP namespaces are independent; find a port that is free in both.
+                }
+            }
+        }
+        throw new IOException("No free loopback TCP/UDP port pair");
+    }
+
     private static int freeUdpPort() throws IOException {
         try (DatagramSocket probe = bindUdp(0)) {
             return probe.getLocalPort();
@@ -645,9 +701,13 @@ class NetherNetInterfaceTest {
         final RakNetInterface rakNet = mock(RakNetInterface.class);
 
         RakNetStandIn() {
+            this(0);
+        }
+
+        RakNetStandIn(int port) {
             this.listener = new Bootstrap().group(this.group).channel(NioDatagramChannel.class)
                     .handler(new ChannelInboundHandlerAdapter())
-                    .bind(new InetSocketAddress(LOOPBACK, 0)).syncUninterruptibly().channel();
+                    .bind(new InetSocketAddress(LOOPBACK, port)).syncUninterruptibly().channel();
             when(this.rakNet.getDatagramChannels()).thenReturn(List.of(this.listener));
         }
 
